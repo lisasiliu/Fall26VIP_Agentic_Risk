@@ -14,7 +14,8 @@ import urllib.request
 PAPER_HOST = "paper-api.alpaca.markets"
 PAPER_BASE = f"https://{PAPER_HOST}"
 DATA_BASE = "https://data.alpaca.markets"
-MAX_NOTIONAL = float(os.environ.get("MVP_MAX_NOTIONAL", "25"))  # USD per order
+MAX_NOTIONAL = float(os.environ.get("MVP_MAX_NOTIONAL", "25"))  # USD per notional order
+MAX_ORDER_VALUE = float(os.environ.get("MVP_MAX_ORDER_VALUE", "5000"))  # USD per share order
 
 # Long-only mapping from the framework's 5-tier rating to a notional order.
 # Hold / REVIEW place nothing; sells only reduce an existing long position.
@@ -94,6 +95,45 @@ class AlpacaPaper:
             "type": "market", "time_in_force": "day",
             "client_order_id": client_order_id[:128],
         })
+
+    def place_qty_order(self, symbol: str, side: str, qty: int, client_order_id: str,
+                        max_value: float | None = None) -> dict:
+        """Whole-share market order. Shares, not notional, because only share orders can go short
+        (Alpaca has no fractional shorting) and because an exact share count is what the per-arm
+        ledger needs to reconstruct each arm's position from its own fills."""
+        if side not in ("buy", "sell"):
+            raise AlpacaError(f"bad side {side!r}")
+        qty = int(qty)
+        if qty < 1:
+            raise AlpacaError(f"qty {qty} must be at least 1 share")
+        cap = MAX_ORDER_VALUE if max_value is None else max_value
+        value = qty * self.latest_price(symbol)
+        if value > cap:
+            raise AlpacaError(f"order {qty} {symbol} ~= ${value:,.0f} exceeds the ${cap:,.0f} cap")
+        return self._request("POST", f"{self.base}/v2/orders", {
+            "symbol": symbol, "qty": str(qty), "side": side,
+            "type": "market", "time_in_force": "day",
+            "client_order_id": client_order_id[:128],
+        })
+
+    def order_by_client_id(self, client_order_id: str) -> dict | None:
+        """The order already placed under this id, or None. Makes a re-run idempotent."""
+        try:
+            return self._request(
+                "GET", f"{self.base}/v2/orders:by_client_order_id?"
+                + urllib.parse.urlencode({"client_order_id": client_order_id}))
+        except AlpacaError as e:
+            if "HTTP 404" in str(e):
+                return None
+            raise
+
+    def position(self, symbol: str) -> dict | None:
+        try:
+            return self._request("GET", f"{self.base}/v2/positions/{urllib.parse.quote(symbol)}")
+        except AlpacaError as e:
+            if "HTTP 404" in str(e):
+                return None
+            raise
 
     def cancel_order(self, order_id: str) -> None:
         self._request("DELETE", f"{self.base}/v2/orders/{order_id}")

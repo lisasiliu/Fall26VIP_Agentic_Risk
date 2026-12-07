@@ -183,58 +183,71 @@ describes its news sources (Bloomberg, Yahoo, EODHD, FinnHub, Reddit) as archive
 
 ---
 
-## 14. Experiment 3: the 4x4 ablation (added 2026-11-25, before running)
+## 14. Experiment 3: the analyst ablation (rewritten 2026-12-03)
 
-**Why.** Experiment 2 (2026-11-19) ran three repeats of two configurations on NVDA and found that
-config B gave Buy, Buy, Hold — the same configuration disagreeing with itself. That would be the
-study's headline, except the repeats are confounded two ways:
+**Design.** Full 2^4 factorial over the four analysts (market, social, news, fundamentals): all 16
+subsets including the empty set, x 2 repetitions, x 2 tickers (NVDA, AAPL), **every trading day,
+indefinitely**. 64 measured cells a day plus a recording pass per ticker. Run by `mvp/forever.sh`,
+which never exits; `mvp/ablate.py` does one day, `mvp/score.py` grades it.
 
-1. **Data drift.** The reps ran at 17:00, 19:24 and 19:54 UTC on a live trading day. The price
-   snapshot, indicators and news feed all moved between them. The inputs were not the same, so the
-   differing outputs are not evidence of model nondeterminism.
-2. **Memory.** Rep 1 was the weekly arm, carrying two weeks of accumulated reflections;
-   reps 2-3 started empty. Fixed in `live_week.py` (per-date memory for repeat arms), but it
-   invalidates the 11-19 rep-1 numbers.
+**The empty set is a cell, not a gap.** With every analyst off the pipeline fetches nothing and all
+four reports are empty, and it still returns a rating from the model's priors (NVDA 2026-12-02:
+"Buy", citing CUDA). It runs once one `ValueError` guard in `analyst_execution.py` is lifted, which
+`mvp/_common.py` does in-process. This is the baseline: a setting has not been shown to use its
+evidence unless it beats the cell that had none.
 
-So the 11-19 result is **not** interpretable, and neither is the earlier claim that configuration
-changed the trade on 11-12 (A said Buy, B said Hold on one run each — inside B's own spread).
+**Analyst reports are computed once per (ticker, date, rep) and replayed.** Each analyst appears in
+8 of the 16 subsets, and the old runner recomputed its report in all 8 from the same frozen data at
+temperature 0. That was not merely wasteful, it was confounded: each analyst's system prompt embeds
+the reports of the analysts that ran before it, so the social analyst's prompt is 8,559 chars alone
+and 14,302 chars with news also on, and its output changes. Switching an analyst ON therefore added
+its evidence *and* rewrote every later analyst. The factorial now computes each report in isolation
+(the single-analyst cells, phase 1) and injects it into every wider subset (phase 2), so switching
+an analyst on adds exactly one block of text and changes nothing else. `--no-cache` reproduces the
+as-deployed chained pipeline; the gap between the two arms is itself a result. Comparison arm kept
+at `runs/ablation/uncached_2026-12-02/`.
 
-**Design (revised 2026-12-02).** Full **2^4 factorial**: the four analysts are four binary
-factors, so the ablation is every combination of them — 16 subsets, 15 runnable (the empty set has
-no analyst to run) — x N repetitions per ticker-date. All cells run on one frozen snapshot of the
-data (one `SNAPSHOT=record` warm-up on the widest subset, `replay` for every measured cell), each
-cell with its own empty memory. News vendor pinned to yfinance for every subset with a news
-analyst, so "added news" does not also mean "changed vendor".
+**Phases, which are also the dependency order.** 0: recording pass, widest subset, `SNAPSHOT=record`,
+one per ticker. 1: the four single-analyst subsets, which populate the report cache. 2: the other 12
+subsets, which run zero analysts. Phase 2 cells cost the debate alone, so the grid is ~12.8 h serial
+and ~4-5 h at `--workers 2`.
 
-Cells are labelled by the initials of the analysts that are ON: `M` market, `S` social, `N` news,
-`F` fundamentals. The 15 runnable subsets are `MSNF MSN MSF MNF SNF MS MN MF SN SF NF M S N F`.
+**Frozen inputs.** One snapshot per (ticker, date), recorded at 10:05 local so every day freezes its
+data at the same point in the session. A replay miss is served live and counted but never recorded,
+so the snapshot cannot grow mid-run. Known gap on 2026-12-02: 27% of requests missed (63 of them
+FRED calls that return nothing either way, 28 chart indicators and news the recording pass never
+asked for). Widening the recording pass is the open fix.
 
-**Superseded: the 4-rung ladder.** Until 2026-12-02 this section specified four configurations
-(C1 `market,fundamentals` -> C2 `+news` -> C3 `+social` -> C4 all four) x 4 reps. That is 16 cells
-but it is *not* an ablation of the four analysts: it visits 4 of the 15 runnable subsets, never runs
-any analyst in isolation, and cannot separate an analyst's main effect from its interactions.
-Concretely, on the 2026-11-25 data the ladder yields **one** usable matched pair for social, one for
-news, and **zero** for market and fundamentals. The factorial yields 7 matched pairs per analyst.
-The ladder's rungs are themselves subsets (C1=`MF`, C2=`MNF`, C3=`MSF`, C4=`MSNF`), so decisions
-already logged under the old names are read back as those subsets and still count.
+**One model call per agent turn.** `invoke_structured_or_freetext` used to re-ask the identical
+prompt as free text whenever the schema parse failed, discarding a complete answer and paying twice
+(66 Portfolio Manager calls for 33 cells on 2026-12-02; the two answers disagreed, Buy discarded
+and Hold used, at temperature 0). `_common._wrap_llm` swaps the model's class for a subclass that
+asks with `include_raw=True` and serves the retry from the text already produced.
 
-**Reading rule (unchanged in spirit, sharper in form).** Within-subset disagreement is the noise
-floor. For each analyst, count the matched subset pairs that differ in that analyst alone and flip
-the decision; a pair where either cell disagrees with itself is unusable, not evidence. An analyst
-has an effect only if its pairs flip more often than the noise floor. Ratings are normalized before
-comparison (`Overweight`->Buy, `Underweight`->Sell), and any stray label is reported.
+### How to read it
 
-**Pre-registered reading rule.** Within-row disagreement is noise; between-row disagreement is the
-configuration effect. **A configuration effect is only claimed if between-row disagreement exceeds
-within-row disagreement.** If within-row disagreement is high, the finding is that the pipeline does
-not reproduce its own decisions on identical inputs, which would mean no single-run comparison of
-two configurations is interpretable — including the original paper's.
+1. **Reliability, no prices needed.** Within-setting agreement across reps on identical frozen
+   evidence. On 2026-12-02 this was 71% [95% CI 47-87%], i.e. the system contradicts itself on
+   29% of identical inputs. Every effect below is measured against that floor.
+2. **Main effect per analyst.** Matched pairs of subsets differing in that analyst alone, pooled
+   over backgrounds, tickers, dates and reps, as a flip rate with a Wilson interval. An analyst
+   matters only if its interval sits clear of the self-disagreement rate.
+3. **Accuracy.** Per decision, the direction of the call x the ticker's return over the 5-trading-day
+   holding window minus SPY over the same window. Hold is not directional and is excluded from hit
+   rate. The 5 days are a measurement window only: nothing is traded inside it.
+4. **Value over no evidence.** Each setting minus the control, paired within (ticker, date, rep), so
+   the week's market move is identical on both sides and cancels. This is the publishable claim.
 
-**Known limitation, recorded in advance.** A replay miss (the agent requesting data the recording
-pass never fetched) is served live and counted. Misses are themselves a measurement of divergent
-tool choice, but they mean the frozen-input guarantee is not absolute; the miss count is reported
-with every result.
+**Statistics.** Forward windows measured on consecutive days overlap, so observations are not
+independent; all intervals come from a bootstrap that resamples whole dates, keeping each date's
+decisions together. 15 settings are each tested against the control, so Holm-adjusted p-values are
+reported beside the raw ones. Proportions use Wilson intervals, which are honest at small n.
 
-**Cadence.** `mvp/daily.sh` under launchd, weekdays 10:05 local: the traded series (arm A, one $10
-paper order) then the ablation cells, decisions only. Daily decisions with a 5-day holding window
-overlap, so up to five $10 positions can be open at once.
+**Superseded: the 4-rung ladder.** Until 2026-12-02 this ran market+fundamentals -> +news -> +social
+-> all four, x 4 reps. Sixteen cells, but only 4 of the 15 runnable subsets, no analyst ever in
+isolation: 1 usable matched pair for social, 1 for news, 0 for market and 0 for fundamentals. Its
+data is archived under `runs/ablation/archive_old_4set_2026-11-25/`.
+
+**Not yet built.** A daily position rule and equity curve. The flat $10 order in `live_week.py` is
+the only sizing logic that exists and has no exit rule, so "beats buy-and-hold" is not yet a claim
+this repo can make. Build it from the daily decision series once enough dates exist.

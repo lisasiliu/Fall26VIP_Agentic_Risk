@@ -10,5 +10,13 @@ __pycache__/
 *.py[cod]
 .DS_Store
 
-# Raw run outputs (large, regenerable)
-runs/
+# Raw run outputs: the bulk (call logs, snapshots, per-cell stdout) is large and regenerable
+# and stays out; the three small result files ARE the study's record and are kept.
+runs/*
+!runs/ablation/
+runs/ablation/*
+!runs/ablation/decisions.jsonl
+!runs/books/
+runs/books/*
+!runs/books/positions.jsonl
+!runs/books/marks.jsonl

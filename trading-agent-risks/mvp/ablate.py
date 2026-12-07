@@ -14,7 +14,8 @@ gives, for each analyst, 7 matched pairs of subsets differing in that analyst al
 effect is measured against every background rather than one.
 
 The ladder's four rungs are themselves subsets (MF, MNF, MSF, MSNF), so decisions already logged
-under the old C1-C4 names are read back as those subsets and count toward the factorial; see LEGACY.
+under the retired ladder's own names are NOT read back: they were produced with the chained
+reports, so their main effects carry the contamination this design exists to remove.
 
 Inputs are frozen: a warm-up pass runs the widest subset with SNAPSHOT=record so the snapshot holds
 every tool call any subset can make, then every measured cell replays it. A replay miss is served
@@ -45,15 +46,22 @@ from _common import RUNS, build_config
 # are ON, e.g. "MF" = market+fundamentals, "MSNF" = all four, "S" = social alone.
 FACTORS = [("M", "market"), ("S", "social"), ("N", "news"), ("F", "fundamentals")]
 CODE = dict(FACTORS)
-# The retired ladder's names, so cells already run under them are not thrown away.
-LEGACY = {"C1": "MF", "C2": "MNF", "C3": "MSF", "C4": "MSNF"}
-
 OUT = RUNS / "ablation"
 LOG = OUT / "decisions.jsonl"
-MINUTES_PER_CELL = 28  # measured on the 2026-11-25 run: 15 cells over 6h39m, qwen3.5:9b on Ollama
 
 
 NONE = "NONE"  # the control cell: every analyst off
+
+# The 17th arm. Same four analysts as MSNF, but it is told what it holds before it decides, so the
+# difference between MSNFPF and MSNF is the value of portfolio feedback itself. It is NOT part of
+# the factorial: subsets() excludes it, so it never enters a matched pair or a main effect.
+#
+# Feedback is off everywhere else on purpose. With it on, two settings diverge both because of
+# their analysts and because they have accumulated different holdings, and those cannot be
+# separated -- you get one clean comparison on day 1 and drift after. Off, every setting sees
+# identical state every day, so the matched pairs are clean on every single day and N grows with
+# the calendar. The books still exist; they sit downstream of the decision and never feed back.
+PF = "MSNFPF"
 
 
 def subsets():
@@ -74,13 +82,15 @@ def analysts_of(label):
     """"MSF" -> "market,social,fundamentals", in the framework's own order; the control -> ""."""
     if label == NONE:
         return ""
+    if label == PF:
+        return ",".join(name for _, name in FACTORS)
     return ",".join(name for code, name in FACTORS if code in label)
 
 
 def canon(rec):
-    """The subset label for a logged record, mapping the retired C1-C4 names across."""
+    """The subset label for a logged record."""
     cfg = rec.get("config", "")
-    return LEGACY.get(cfg, cfg)
+    return cfg
 
 
 # The state key each analyst writes its report into. Injecting these is what lets a subset
@@ -140,6 +150,7 @@ def _cells(reps, warmup=True):
     for r in range(1, reps + 1):
         cells += [(1, s, r) for s in singles]
         cells += [(2, s, r) for s in subsets() if s not in singles]
+    cells += [(2, PF, 1)]       # the portfolio-feedback arm, once a day
     return cells
 
 
@@ -215,14 +226,19 @@ def run(a):
                 continue
             jobs.append((phase, ticker, label, rep))
 
+    # Longest cell seen is the ~39 min warm-up; anything past the cap is hung, not slow.
+    CELL_TIMEOUT = float(os.environ.get("CELL_TIMEOUT_MIN", "60")) * 60
     t0 = time.time()
-    for phase in sorted({p for p, _, _, _ in jobs}):
-        batch = [j for j in jobs if j[0] == phase]
+    # Barriers are (rep, phase), not phase alone. Rep 1 is the sequence the books trade, so it has
+    # to be complete while the market is still open; rep 2 is only the repeatability check and can
+    # run late. Ordering by phase alone interleaved the reps and pushed rep 1 past the close.
+    for rep_, phase in sorted({(j[3], j[0]) for j in jobs}):
+        batch = [j for j in jobs if j[0] == phase and j[3] == rep_]
         # Phase 0 writes the snapshot every later phase reads, so one recorder per ticker at a
         # time; the rest are read-only against it and run as wide as --workers allows.
         width = len(tickers) if phase == 0 else a.workers
-        print(f"\n=== phase {phase}: {len(batch)} cells, {width} at a time "
-              f"({time.time() - t0:.0f}s elapsed) ===", flush=True)
+        print(f"\n=== rep {rep_} phase {phase}: {len(batch)} cells, {width} at a time "
+              f"({(time.time() - t0) / 60:.0f} min elapsed) ===", flush=True)
         queue, running = list(batch), {}
         while queue or running:
             while queue and len(running) < width:
@@ -231,8 +247,11 @@ def run(a):
                        "--ticker", ticker, "--date", day, "--label", label, "--rep", str(rep)]
                 if a.no_cache:
                     cmd.append("--no-cache")
-                if a.full_bodies:
-                    cmd.append("--full-bodies")
+                cmd += ["--tickers", a.tickers]
+                if a.excerpt:
+                    cmd.append("--excerpt")
+                if a.no_books:
+                    cmd.append("--no-books")
                 out = (OUT / day / ticker / f"{label}r{rep}")
                 out.mkdir(parents=True, exist_ok=True)
                 fh = (out / "stdout.log").open("w")
@@ -240,6 +259,19 @@ def run(a):
                     f"{ticker} {label}r{rep}", fh, time.time())
             for proc in list(running):
                 if proc.poll() is None:
+                    # A wedged model server leaves the HTTP read blocked with no timeout, and one
+                    # such cell stalled the whole 2026-12-03 pass for two days, so the next day
+                    # never started. Any cell past the cap is killed and recorded as a failure.
+                    if time.time() - running[proc][2] > CELL_TIMEOUT:
+                        proc.kill()
+                        try:
+                            proc.wait(30)
+                        except Exception:
+                            pass
+                        name, fh, started = running.pop(proc)
+                        fh.close()
+                        print(f"  {name:<18} {'TIMEOUT killed':<16} "
+                              f"{(time.time() - started) / 60:5.1f} min", flush=True)
                     continue
                 name, fh, started = running.pop(proc)
                 fh.close()
@@ -270,11 +302,18 @@ def cell(a):
     analysts = analysts_of(label)
     # A phase-2 cell runs no analysts and is handed their reports instead. Phase 0 and the
     # single-analyst cells of phase 1 must actually run them.
-    cache = None if (a.no_cache or rep == 0 or label in CODE) else cached_reports(day, ticker, rep, label)
+    cache_label = "".join(c for c, _ in FACTORS) if label == PF else label
+    cache = None if (a.no_cache or rep == 0 or label in CODE) else \
+        cached_reports(day, ticker, rep, cache_label)
     selected = [] if cache is not None else (analysts.split(",") if analysts else [])
 
     cfg = build_config(cell_dir / "logs", cell_dir / "memory.md")
-    cfg["checkpoint_enabled"] = True
+    # No mid-graph checkpointer. Its SQLite file is keyed per TICKER, so two cells of the same
+    # ticker running in parallel collide with "database is locked"; and a checkpoint surviving a
+    # code change lets a re-run silently resume a stage the old code produced, which is how a
+    # 2026-12-02 smoke test appeared to pass while never running its analyst. Resume already works
+    # at cell granularity off decisions.jsonl, and a cell is ~11-14 min, so there is little to save.
+    cfg["checkpoint_enabled"] = False
     rec = {"ticker": ticker, "date": day, "config": label, "rep": rep, "arm": arm,
            "analysts": analysts,
            "factors": {c: (c in label and label != NONE) for c, _ in FACTORS},
@@ -285,8 +324,19 @@ def cell(a):
     rec["calls_log"] = str(calls)
     try:
         with CallLogger(calls, ticker=ticker, day=day, label=label, rep=rep, arm=arm,
-                        full_bodies=a.full_bodies) as cl:
+                        full_bodies=not a.excerpt) as cl:
             ta = TradingAgentsGraph(selected_analysts=selected, config=cfg, callbacks=[cl])
+            # Each setting runs its own money and is told what it holds before it decides, so the
+            # agents can tell adding to a full position from opening a new one. One book per
+            # setting; rep 1 is the rep that trades it (see below).
+            pc = None
+            if label == PF and not a.no_books:
+                # The only arm that sees its own position. Everything else decides from market
+                # evidence alone, so the 16 settings stay comparable to each other every day.
+                import books
+                all_tk = [x.strip().upper() for x in a.tickers.split(",") if x.strip()] or [ticker]
+                pc = books.context(label, ticker, all_tk)
+                rec["portfolio_in"] = pc.render(ticker)
             if cache:
                 # Hand the debate the frozen reports instead of regenerating them.
                 orig_state = ta.create_run_state
@@ -297,9 +347,12 @@ def cell(a):
                     return st
 
                 ta.create_run_state = with_reports
-            final_state, rating = ta.propagate(ticker, day)
+            final_state, rating = ta.propagate(ticker, day, portfolio=pc)
         rec["rating"] = rating
         rec["calls_saved"] = _common.calls_saved()
+        # The cell does NOT trade. Every book is executed at one moment, by `books.py broker`,
+        # after rep 1 of the whole grid is in -- so all 17 share one spread and one timestamp
+        # and no curve is advantaged by having been priced at a luckier minute.
         # A single-analyst cell is the only place a report is produced from scratch, so it is
         # the cache for every wider subset in this rep.
         if label in CODE and rep >= 1:
@@ -403,15 +456,20 @@ for name in ("run", "plan"):
                    help="recompute analyst reports in every subset (the pre-2026-12-03 behaviour)")
     p.add_argument("--only", help="comma-separated subset labels to run, e.g. MSF,MF (default: all)")
     p.add_argument("--rep", help="comma-separated rep numbers to run, e.g. 3 (default: all)")
-    p.add_argument("--full-bodies", action="store_true",
-                   help="store complete prompt/response text in calls.jsonl (default: on for run)")
+    p.add_argument("--excerpt", action="store_true",
+                   help="store head/tail excerpts in calls.jsonl instead of the full prompt text")
+    p.add_argument("--no-books", action="store_true",
+                   help="decide without a portfolio and trade no book (the one-shot ablation)")
 c = sub.add_parser("cell", help="run one cell; this is what `run` launches per subprocess")
 c.add_argument("--ticker", required=True)
 c.add_argument("--date")
 c.add_argument("--label", required=True)
 c.add_argument("--rep", type=int, required=True)
 c.add_argument("--no-cache", action="store_true")
-c.add_argument("--full-bodies", action="store_true")
+c.add_argument("--excerpt", action="store_true")
+c.add_argument("--no-books", action="store_true")
+c.add_argument("--tickers", default="NVDA,AAPL",
+               help="the full book universe, so cash and other positions are right")
 sub.add_parser("report")
 a = ap.parse_args()
 raise SystemExit({"run": run, "plan": plan, "report": report, "cell": cell}[a.cmd](a))

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Restarts mvp/forever.sh at login and whenever it exits, so the study survives a reboot.
+     forever.sh takes its own lock, so a duplicate launch exits harmlessly.
+
+     NOTE: the repo was moved out of ~/Desktop on 2026-12-03 precisely so launchd can read it.
+     /bin/bash, which has no Full Disk Access, and every run dies instantly with
+     "Operation not permitted" while reporting success. That is what killed the previous
+     daily job silently from 2026-11-26 to 2026-12-02. So BEFORE installing this, do one of:
+
+       (a) move the repo out of ~/Desktop (preferred -- no permissions to manage):
+             mv ~/Desktop/Classes/VIP_500CQ/Fall26VIP_Agentic_Risk ~/research/
+           then update WorkingDirectory and ProgramArguments below to the new path, or
+       (b) System Settings > Privacy & Security > Full Disk Access > add /bin/bash.
+
+     Install:   cp mvp/com.lisasiliu.tradingagents.forever.plist ~/Library/LaunchAgents/
+                launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.lisasiliu.tradingagents.forever.plist
+     Verify:    launchctl list | grep tradingagents     # pid in column 1, not "-"
+     Stop:      touch runs/ablation/STOP                # or launchctl bootout ...
+-->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.lisasiliu.tradingagents.forever</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/caffeinate</string>
+    <string>-i</string>
+    <string>/bin/bash</string>
+    <string>/Users/lisasiliu/research/Fall26VIP_Agentic_Risk/trading-agent-risks/mvp/forever.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/lisasiliu/research/Fall26VIP_Agentic_Risk/trading-agent-risks</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>300</integer>
+  <key>StandardOutPath</key><string>/Users/lisasiliu/research/Fall26VIP_Agentic_Risk/trading-agent-risks/runs/live/forever.log</string>
+  <key>StandardErrorPath</key><string>/Users/lisasiliu/research/Fall26VIP_Agentic_Risk/trading-agent-risks/runs/live/forever.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OLLAMA_NUM_PARALLEL</key><string>2</string>
+    <key>OLLAMA_MAX_LOADED_MODELS</key><string>1</string>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin</string>
+  </dict>
+</dict></plist>

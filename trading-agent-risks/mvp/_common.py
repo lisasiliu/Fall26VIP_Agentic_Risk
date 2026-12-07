@@ -31,6 +31,9 @@ def _disable_thinking_for_ollama():
     def patched(config):
         kw = orig(config)
         kw["reasoning_effort"] = "none"
+        # Without this the SDK waits forever on a wedged local server: on 2026-12-03 one call to
+        # the Neutral Analyst never returned and blocked the run for two days.
+        kw.setdefault("timeout", float(os.environ.get("LLM_TIMEOUT_S", "600")))
         return kw
     factory.build_llm_kwargs = patched
     openai_client._supports_reasoning_effort = lambda model: True
@@ -240,12 +243,17 @@ def _prompt_key(prompt):
     return hashlib.sha256(repr(prompt).encode()).hexdigest()
 
 
+# id(llm) -> {prompt key: the text a failed structured call already produced}
+_RAW = {}
+_REUSED = {}
+
+
 class _StructuredProxy:
     """A with_structured_output wrapper that keeps the raw text when the parse fails."""
 
-    def __init__(self, inner, parent):
+    def __init__(self, inner, store):
         self._inner = inner
-        self._parent = parent
+        self._store = store
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -259,41 +267,46 @@ class _StructuredProxy:
             return parsed
         text = getattr(out.get("raw"), "content", "") or ""
         if text.strip():
-            # Park it under this exact prompt. The agent's fallback re-invokes the plain
-            # model with the identical prompt, and _LLMProxy.invoke serves it from here.
-            self._parent._raw[_prompt_key(prompt)] = text
+            # Park it under this exact prompt. The agent's fallback re-invokes the plain model
+            # with the identical prompt, and the patched invoke below serves it from here.
+            self._store[_prompt_key(prompt)] = text
         return None                        # the agents' "structured miss" signal
 
 
-class _LLMProxy:
-    """Chat model that answers a repeat of a just-failed structured prompt for free."""
+def _wrap_llm(llm):
+    """Give `llm` the two overrides, by swapping in a subclass of its own class.
 
-    def __init__(self, inner):
-        self._inner = inner
-        self._raw = {}
-        self.reused = 0
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
+    Wrapping it in a proxy object is not an option: LangChain pipes the model into LCEL chains
+    (`prompt | llm`), which type-checks for a Runnable and rejects anything else -- the market
+    analyst's report step fails with "Expected a Runnable ... got _LLMProxy". Substituting
+    __class__ for a subclass that adds no fields leaves the same object, still a Runnable, still
+    the same pydantic model, with two methods overridden.
+    """
+    cls = type(llm)
+    if getattr(cls, "_ar_no_double", False):
+        return llm
+    base_wso, base_invoke = cls.with_structured_output, cls.invoke
 
     def with_structured_output(self, schema, **kw):
         kw.pop("include_raw", None)
         try:
-            inner = self._inner.with_structured_output(schema, include_raw=True, **kw)
+            inner = base_wso(self, schema, include_raw=True, **kw)
         except (NotImplementedError, AttributeError, TypeError):
-            return self._inner.with_structured_output(schema, **kw)
-        return _StructuredProxy(inner, self)
+            return base_wso(self, schema, **kw)
+        return _StructuredProxy(inner, _RAW.setdefault(id(self), {}))
 
-    def invoke(self, prompt, *a, **k):
-        text = self._raw.pop(_prompt_key(prompt), None)
+    def invoke(self, input, config=None, **kw):
+        text = (_RAW.get(id(self)) or {}).pop(_prompt_key(input), None)
         if text is not None:
             from langchain_core.messages import AIMessage
-            self.reused += 1
+            _REUSED[id(self)] = _REUSED.get(id(self), 0) + 1
             return AIMessage(content=text)
-        return self._inner.invoke(prompt, *a, **k)
+        return base_invoke(self, input, config, **kw)
 
-
-REUSED_CALLS = []   # the live proxies, so a run can report how many calls it saved
+    llm.__class__ = type(f"NoDoubleCall_{cls.__name__}", (cls,),
+                         {"with_structured_output": with_structured_output,
+                          "invoke": invoke, "_ar_no_double": True})
+    return llm
 
 
 def _patch_no_double_call():
@@ -305,13 +318,7 @@ def _patch_no_double_call():
     def patched(config, tier, **extra):
         client = orig(config, tier, **extra)
         get_llm = client.get_llm
-
-        def wrapped_get_llm():
-            proxy = _LLMProxy(get_llm())
-            REUSED_CALLS.append(proxy)
-            return proxy
-
-        client.get_llm = wrapped_get_llm
+        client.get_llm = lambda: _wrap_llm(get_llm())
         return client
 
     patched._ar_no_double_call = True
@@ -324,4 +331,4 @@ def _patch_no_double_call():
 
 def calls_saved():
     """How many free-text retries were served from an already-paid-for answer."""
-    return sum(p.reused for p in REUSED_CALLS)
+    return sum(_REUSED.values())
